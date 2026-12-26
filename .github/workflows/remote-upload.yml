@@ -1,0 +1,677 @@
+# remote-upload v19
+name: remote-upload
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: file link
+        required: true
+      path:
+        description: file path or folder in the repository
+        required: false
+        default: ''
+      extract:
+        description: unzip the downloaded zip into the folder
+        required: false
+        default: 'false'
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect link type
+        id: kind
+        env:
+          SRC_URL: ${{ inputs.url }}
+        run: |
+          if printf '%s' "$SRC_URL" | grep -Eiq '^magnet:\?.*xt=urn:btih:'; then
+            echo "magnet=true" >> "$GITHUB_OUTPUT"
+            echo "video=false" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$SRC_URL" | grep -Eiq '^https?://((www|m)\.)?(youtube\.com|youtu\.be|instagram\.com)/'; then
+            echo "video=true" >> "$GITHUB_OUTPUT"
+            echo "magnet=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "video=false" >> "$GITHUB_OUTPUT"
+            echo "magnet=false" >> "$GITHUB_OUTPUT"
+          fi
+          # the proxy lists (good_proxies.txt and the public list) are used ONLY for a YouTube link
+          if printf '%s' "$SRC_URL" | grep -Eiq '^https?://((www|m)\.)?(youtube\.com|youtu\.be)/'; then
+            echo "youtube=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "youtube=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Video - install tools (yt-dlp, deno, bgutil, Xray, xray-knife)
+        if: steps.kind.outputs.video == 'true'
+        run: |
+          set +e
+          mkdir -p /tmp/yt/logs /tmp/dl
+          exec > >(tee -a /tmp/yt/logs/1_install.log) 2>&1
+          echo "[$(date -u +%T)] STEP install tools: start"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg curl unzip
+          pip install -U "yt-dlp[default,deno]" bgutil-ytdlp-pot-provider
+          cd /tmp/yt
+          wget -q "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+          unzip -q Xray-linux-64.zip -d xray && chmod +x xray/xray
+          wget -q "https://github.com/lilendian0x00/xray-knife/releases/latest/download/Xray-knife-linux-64.zip"
+          unzip -q Xray-knife-linux-64.zip -d knife && chmod +x knife/xray-knife
+          cat > fix_inbound.py <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          cfg = json.load(open(p))
+          cfg['inbounds'] = [{'port': 10808, 'protocol': 'socks', 'settings': {'auth': 'noauth', 'udp': True}}]
+          json.dump(cfg, open(p, 'w'))
+          PY
+          yt-dlp --version
+          ./xray/xray version | head -1
+          echo "[$(date -u +%T)] STEP install tools: done"
+
+      - name: Video - start bgutil PO token provider
+        if: steps.kind.outputs.video == 'true'
+        run: |
+          set +e
+          docker run -d --name bgutil-provider -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
+          for i in $(seq 1 15); do
+            curl -s --max-time 2 http://127.0.0.1:4416/ping && { echo; echo "bgutil ready"; break; }
+            sleep 1
+          done
+
+      - name: Video - download (saved proxies first with NO test; test fresh ones only if needed)
+        if: steps.kind.outputs.video == 'true'
+        env:
+          SRC_URL: ${{ inputs.url }}
+          YT_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          IS_YT: ${{ steps.kind.outputs.youtube }}
+          # public repository whose proxy-keeper workflow refreshes this list every 10 minutes (read only for a YouTube link)
+          PROXY_LIST_URL: https://raw.githubusercontent.com/mbfhdv-cell/pro-x-y/main/good_proxies.txt
+        run: |
+          set +e
+          cd /tmp/yt
+          exec > >(tee -a /tmp/yt/logs/3_download.log) 2>&1
+          echo "[$(date -u +%T)] STEP download: start  url=$SRC_URL"
+          : > valid.txt
+          : > failed.txt
+          : > ok.txt
+          : > logs/attempts.txt
+          TEST_URL="https://www.youtube.com/"
+          printf '%s' "$SRC_URL" | grep -qi instagram && TEST_URL="https://www.instagram.com/"
+          # 1) list kept fresh by the public proxy-keeper repository   2) this repository's own saved list
+          CENTRAL=/tmp/yt/central.txt
+          LOCAL="$GITHUB_WORKSPACE/good_proxies.txt"
+          CENTRAL_OK=no
+          if [ "$IS_YT" = "true" ]; then touch "$LOCAL"; else LOCAL=/dev/null; fi
+          if [ "$IS_YT" != "true" ]; then
+            echo "not a YouTube link: the proxy lists are NOT used (direct download only)"
+            : > "$CENTRAL"
+          elif curl -sfL --max-time 20 "${PROXY_LIST_URL}?t=$(date +%s)" -o "$CENTRAL"; then
+            tr -d '\r' < "$CENTRAL" | grep -v '^$' > central.tmp; mv central.tmp "$CENTRAL"
+            if [ -s "$CENTRAL" ]; then CENTRAL_OK=yes; fi
+            echo "public repo list: $(grep -c . "$CENTRAL") proxies ($PROXY_LIST_URL)"
+            echo "  public repo hosts: $(sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#' "$CENTRAL" | tr '\n' ' ')"
+          else
+            echo "WARNING: public repo list is NOT reachable ($PROXY_LIST_URL)"
+            : > "$CENTRAL"
+          fi
+          echo "own saved list (this repo): $(grep -c . "$LOCAL") proxies"
+          echo "  own list hosts: $(sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#' "$LOCAL" | tr '\n' ' ')"
+          COOKIE_ARGS=()
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > cookies.txt
+            COOKIE_ARGS=(--cookies cookies.txt)
+            echo "cookies: used"
+          else
+            echo "cookies: none (secret YOUTUBE_COOKIES is empty)"
+          fi
+          YT_COMMON=(--js-runtimes deno --no-playlist --playlist-items 1 -S "res:720,vcodec:h264,acodec:aac" --merge-output-format mp4 --remux-video mp4 -o "/tmp/dl/v.%(ext)s")
+
+          n=0
+          # try_download <link> : download through this proxy, return 0 on success (no pre-test, the download IS the test)
+          try_download() {
+            local link="$1" src="$2" host XPID YT_RC ERR1
+            n=$((n+1))
+            host=$(echo "$link" | sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#')
+            echo "=== attempt $n: proxy=$host  source=$src ==="
+            ./knife/xray-knife parse -c "$link" --json > xray/config.json 2> parse_err.txt || { echo "attempt $n via $host [source: $src]: FAILED parse: $(head -c 120 parse_err.txt | tr '\n' ' ')" | tee -a logs/attempts.txt; echo "$link" >> failed.txt; return 1; }
+            python3 fix_inbound.py xray/config.json || { echo "attempt $n via $host [source: $src]: FAILED inbound" | tee -a logs/attempts.txt; echo "$link" >> failed.txt; return 1; }
+            ./xray/xray run -c xray/config.json > "logs/xray_$n.log" 2>&1 &
+            XPID=$!
+            for i in $(seq 1 20); do (echo > /dev/tcp/127.0.0.1/10808) 2>/dev/null && break; sleep 0.5; done
+            yt-dlp --proxy "socks5://127.0.0.1:10808" "${COOKIE_ARGS[@]}" "${YT_COMMON[@]}" -v -- "$SRC_URL" 2>&1 | tee "logs/ytdlp_$n.log"
+            YT_RC=${PIPESTATUS[0]}
+            ERR1=$(grep -E "^ERROR:" "logs/ytdlp_$n.log" | head -1 | cut -c1-200)
+            echo "yt-dlp exit code: $YT_RC"
+            if [ -f /tmp/dl/v.mp4 ]; then
+              kill $XPID 2>/dev/null; wait $XPID 2>/dev/null
+              echo "attempt $n via $host [source: $src]: SUCCESS" | tee -a logs/attempts.txt
+              echo "USED PROXY: $host  (source: $src)"
+              echo "$link" >> ok.txt
+              return 0
+            fi
+            echo "proxy exit IP: $(curl --socks5-hostname 127.0.0.1:10808 -s --max-time 10 https://ipinfo.io/json 2>/dev/null | tr -d '\n ' | cut -c1-200)"
+            kill $XPID 2>/dev/null; wait $XPID 2>/dev/null
+            echo "attempt $n via $host [source: $src]: FAILED rc=$YT_RC $ERR1" | tee -a logs/attempts.txt
+            echo "$link" >> failed.txt
+            rm -f /tmp/dl/v.*
+            return 1
+          }
+
+          # test_link <link> : quick check that a FRESH proxy reaches the site (and, for YouTube, the video is playable)
+          test_link() {
+            local link="$1" RESP RC STATUS FINAL PLAY XPID host
+            tested=$((tested+1))
+            host=$(echo "$link" | sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#')
+            ./knife/xray-knife parse -c "$link" --json > cfg.json 2> parse_err.txt || { echo "FAIL [$tested] $host: parse error: $(head -c 120 parse_err.txt | tr '\n' ' ')"; return 1; }
+            python3 fix_inbound.py cfg.json 2>/dev/null || { echo "FAIL [$tested] $host: could not set local inbound"; return 1; }
+            ./xray/xray run -c cfg.json > xray_test.log 2>&1 &
+            XPID=$!
+            sleep 1
+            RESP=$(curl --socks5 127.0.0.1:10808 -s -o /dev/null -w "%{http_code}|%{url_effective}" --max-time 10 -L "$TEST_URL" 2>/dev/null)
+            RC=$?
+            STATUS=${RESP%%|*}; FINAL=${RESP#*|}
+            PLAY="OK"
+            if [ $RC -eq 0 ] && [ "$STATUS" = "200" ] && printf '%s' "$TEST_URL" | grep -q youtube; then
+              PLAY=$(curl --socks5 127.0.0.1:10808 -s --max-time 20 -L -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" "$SRC_URL" 2>/dev/null | grep -o -m1 '"playabilityStatus":{"status":"[A-Z_]*"' | head -1 | sed -E 's/.*:"([A-Z_]+)"$/\1/')
+              [ -z "$PLAY" ] && PLAY="NONE"
+            fi
+            kill $XPID 2>/dev/null; wait $XPID 2>/dev/null
+            if [ $RC -eq 0 ] && [ "$STATUS" = "200" ] && [ "$PLAY" = "OK" ] && ! echo "$FINAL" | grep -q "/sorry"; then
+              echo "OK [$tested] $host (http=$STATUS video=$PLAY)"
+              return 0
+            fi
+            echo "FAIL [$tested] $host: curl_exit=$RC http=$STATUS final=$FINAL video=$PLAY"
+            return 1
+          }
+
+          # ===== PHASE A: proxies of the public repo -> download straight away, NO test =====
+          if [ "$CENTRAL_OK" = "yes" ]; then
+            echo "##### PHASE A: $(grep -c . "$CENTRAL") proxies from the public repo -> direct download, no test"
+            while IFS= read -r link <&3; do
+              [ -z "$link" ] && continue
+              if try_download "$link" "public-repo list (used without test)"; then break; fi
+            done 3< "$CENTRAL"
+          else
+            echo "##### PHASE A skipped: public repo list is not available"
+          fi
+
+          # ===== PHASE B: this repository's own saved proxies -> download straight away, NO test =====
+          if [ "$IS_YT" = "true" ] && [ ! -f /tmp/dl/v.mp4 ]; then
+            echo "##### PHASE B: $(grep -c . "$LOCAL") own saved proxies -> direct download, no test"
+            while IFS= read -r link <&3; do
+              [ -z "$link" ] && continue
+              grep -qxF "$link" "$CENTRAL" && continue   # already tried in phase A
+              if try_download "$link" "own list in this repo (used without test)"; then break; fi
+            done 3< "$LOCAL"
+          fi
+          echo "phases A/B: $([ -f /tmp/dl/v.mp4 ] && echo 'downloaded without any test' || echo 'no ready proxy worked')" | tee logs/test_summary.txt
+
+          # ===== PHASE C: ONLY now (both lists missing or failed) -> test fresh configs, like before =====
+          if [ "$IS_YT" = "true" ] && [ ! -f /tmp/dl/v.mp4 ]; then
+            echo "##### PHASE C: testing fresh configs (public list and own list gave nothing)"
+            curl -sL "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Protocols/vless.txt" -o vless.txt
+            echo "fresh configs: $(grep -c . vless.txt)"
+            tested=0; new_tested=0
+            START=$(date +%s)
+            while IFS= read -r link <&3; do
+              [ -z "$link" ] && continue
+              grep -qxF "$link" "$CENTRAL" && continue   # already tried
+              grep -qxF "$link" "$LOCAL" && continue     # already tried
+              new_tested=$((new_tested+1))
+              [ $new_tested -gt 400 ] && { echo "reached 400 tested configs"; break; }
+              [ $(( $(date +%s) - START )) -gt 900 ] && { echo "time budget reached"; break; }
+              if test_link "$link"; then
+                echo "$link" >> valid.txt
+                if try_download "$link" "fresh config (tested now)"; then break; fi
+              fi
+            done 3< vless.txt
+            echo "phase C: tested=$tested working_found=$(grep -c . valid.txt)" | tee -a logs/test_summary.txt
+          fi
+          cp valid.txt logs/valid.txt
+
+          # ===== last resort: direct connection =====
+          if [ ! -f /tmp/dl/v.mp4 ]; then
+            echo "=== last resort: direct connection (no proxy) ==="
+            yt-dlp "${COOKIE_ARGS[@]}" "${YT_COMMON[@]}" -v -- "$SRC_URL" 2>&1 | tee logs/ytdlp_direct.log
+            if [ -f /tmp/dl/v.mp4 ]; then echo "direct (no proxy): SUCCESS" | tee -a logs/attempts.txt; else echo "direct (no proxy): FAILED $(grep -E '^ERROR:' logs/ytdlp_direct.log | head -1 | cut -c1-200)" | tee -a logs/attempts.txt; fi
+          fi
+          echo "=== DOWNLOAD SUMMARY (every attempt: proxy + where it came from) ==="
+          cat logs/attempts.txt
+          grep SUCCESS logs/attempts.txt | sed 's/^/>>> USED: /' 
+          if [ ! -f /tmp/dl/v.mp4 ]; then
+            echo "download failed on every proxy and directly - see the logs artifact"
+            exit 1
+          fi
+          ls -l /tmp/dl/v.mp4
+          echo "[$(date -u +%T)] STEP download: done"
+
+      - name: Magnet - download with aria2 and publish in Releases
+        if: steps.kind.outputs.magnet == 'true'
+        timeout-minutes: 110
+        env:
+          SRC_URL: ${{ inputs.url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          mkdir -p /tmp/mg/meta /tmp/mg/data
+          LIMIT=2140000000
+          # live status for the PC program: a JSON text in the body of a DRAFT release, created right now (before aria2 is installed and the metadata is fetched)
+          RID=""
+          mpush() {
+            [ -n "$RID" ] || return 0
+            local OUT BODY
+            BODY=$(printf '%s' "$1" | sed "s/^{/{\"run\":\"$GITHUB_RUN_ID\",/")
+            OUT=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RID" -f body="$BODY" --jq .id 2>&1)
+            if [ "$OUT" = "$RID" ]; then echo "[status] $1"; else echo "status push FAILED: $OUT"; fi
+            return 0
+          }
+          RID=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="remote-$GITHUB_RUN_ID" -f target_commitish="$GITHUB_REF_NAME" -f name="magnet-$GITHUB_RUN_ID" -f body="{\"run\":\"$GITHUB_RUN_ID\",\"v\":1,\"phase\":\"meta\",\"step\":\"install\",\"el\":0}" -F draft=true --jq .id 2>/dev/null)
+          [ -n "$RID" ] && echo "$RID" > /tmp/mg/rid
+          echo "live status release id: ${RID:-none}"
+          echo "[$(date -u +%T)] STEP magnet: install aria2"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 zip
+          aria2c --version | head -1
+          TRK=$(curl -sL --max-time 30 https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt | grep -v '^$' | paste -sd, -)
+          echo "public trackers: $(printf '%s' "$TRK" | tr ',' '\n' | grep -c .)"
+          COMMON=(--enable-dht=true --enable-peer-exchange=true --bt-enable-lpd=false --seed-time=0 --file-allocation=none --console-log-level=warn --summary-interval=30)
+          [ -n "$TRK" ] && COMMON+=("--bt-tracker=$TRK")
+
+          echo "[$(date -u +%T)] STEP magnet: fetching metadata (up to 5 minutes)"
+          M0=$(date +%s)
+          mpush '{"v":1,"phase":"meta","step":"metadata","el":0,"lim":300}'
+          timeout 300 aria2c "${COMMON[@]}" --bt-metadata-only=true --bt-save-metadata=true --follow-torrent=false -d /tmp/mg/meta -- "$SRC_URL" &
+          APID=$!
+          N=0
+          while kill -0 "$APID" 2>/dev/null; do
+            sleep 1
+            N=$((N+1))
+            if [ $((N % 8)) -eq 0 ]; then
+              mpush "$(printf '{"v":1,"phase":"meta","step":"metadata","el":%d,"lim":300}' $(( $(date +%s) - M0 )))"
+            fi
+          done
+          wait "$APID"
+          TORRENT=$(ls /tmp/mg/meta/*.torrent 2>/dev/null | head -1)
+          if [ -z "$TORRENT" ]; then
+            echo "ERROR: could not get the torrent metadata from the magnet (no peers found, or dead magnet)"
+            mpush '{"v":1,"phase":"error","msg":"nometa"}'
+            exit 1
+          fi
+          cat > /tmp/mg/info.py <<'PY'
+          import sys
+          def dec(b, i=0):
+              c = b[i:i+1]
+              if c == b'i':
+                  j = b.index(b'e', i); return int(b[i+1:j]), j+1
+              if c == b'l':
+                  i += 1; r = []
+                  while b[i:i+1] != b'e':
+                      v, i = dec(b, i); r.append(v)
+                  return r, i+1
+              if c == b'd':
+                  i += 1; r = {}
+                  while b[i:i+1] != b'e':
+                      k, i = dec(b, i); v, i = dec(b, i); r[k] = v
+                  return r, i+1
+              j = b.index(b':', i); n = int(b[i:j]); return b[j+1:j+1+n], j+1+n
+          d, _ = dec(open(sys.argv[1], 'rb').read())
+          inf = d[b'info']
+          size = inf[b'length'] if b'length' in inf else sum(f[b'length'] for f in inf[b'files'])
+          name = inf[b'name'].decode('utf-8', 'replace')
+          print(size)
+          print(name)
+          PY
+          python3 /tmp/mg/info.py "$TORRENT" > /tmp/mg/info.txt
+          TSIZE=$(sed -n 1p /tmp/mg/info.txt)
+          TNAME=$(sed -n 2p /tmp/mg/info.txt | tr '/\\:*?"<>|' '_')
+          [ -n "$TNAME" ] || TNAME="magnet-$GITHUB_RUN_ID"
+          echo "torrent name: $TNAME"
+          echo "torrent size: $TSIZE bytes"
+          if [ "$TSIZE" -gt "$LIMIT" ]; then
+            echo "ERROR: torrent is $TSIZE bytes; one GitHub release file can hold at most 2 GiB. Nothing was downloaded."
+            exit 1
+          fi
+
+          printf '%s\n' "${COMMON[@]}" > /tmp/mg/flags.txt
+          cat > /tmp/mg/dl.py <<'PY'
+          import json, os, re, shutil, subprocess, sys, time, urllib.request
+
+          TORRENT, TNAME, TSIZE = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          DRY = os.environ.get('DRY') == '1'
+          REPO = os.environ.get('GITHUB_REPOSITORY', '')
+          RUN = os.environ.get('GITHUB_RUN_ID', '0')
+          REF = os.environ.get('GITHUB_REF_NAME', 'main')
+          TOKEN = os.environ.get('GH_TOKEN', '')
+          DATA = os.environ.get('MG_DATA', '/tmp/mg/data')
+          RIDF = os.environ.get('MG_RIDFILE', '/tmp/mg/rid')
+          FLAGS = os.environ.get('MG_FLAGS', '/tmp/mg/flags.txt')
+          TAG = 'remote-' + RUN
+          LIMIT = 2147483000
+          RID = None
+          try:
+              RID = int(open(RIDF).read().strip())
+          except Exception:
+              RID = None
+          LAST = 0.0
+
+          def say(*a):
+              print(*a, flush=True)
+
+          def safe(n):
+              return re.sub(r'[\\/:*?"<>|]', '_', n).strip().strip('.') or 'file'
+
+          def num(x):
+              try:
+                  return int(x)
+              except Exception:
+                  return 0
+
+          def gh(method, path, body=None):
+              if DRY:
+                  say('[dry] GH', method, path, json.dumps(body)[:200] if body else '')
+                  return {'id': 1}
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request('https://api.github.com' + path, method=method, data=data)
+              req.add_header('Authorization', 'Bearer ' + TOKEN)
+              req.add_header('Accept', 'application/vnd.github+json')
+              req.add_header('X-GitHub-Api-Version', '2022-11-28')
+              if data is not None:
+                  req.add_header('Content-Type', 'application/json')
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  t = r.read()
+              return json.loads(t) if t else {}
+
+          # the live status is written into the body of a DRAFT release (the PC program reads it while the job runs)
+          def push(st, force=False):
+              global RID, LAST
+              if not force and time.time() - LAST < 8:
+                  return
+              LAST = time.time()
+              st['run'] = RUN
+              body = json.dumps(st, separators=(',', ':'))
+              try:
+                  if RID is None:
+                      r = gh('POST', '/repos/%s/releases' % REPO, {'tag_name': TAG, 'target_commitish': REF, 'name': TNAME, 'body': body, 'draft': True})
+                      RID = r['id']
+                      open(RIDF, 'w').write(str(RID))
+                  else:
+                      gh('PATCH', '/repos/%s/releases/%s' % (REPO, RID), {'body': body})
+              except Exception as e:
+                  detail = ''
+                  try:
+                      detail = e.read().decode('utf-8', 'replace')[:300]
+                  except Exception:
+                      pass
+                  say('status push failed:', e, detail)
+
+          def rpc(method, params=None):
+              payload = json.dumps({'jsonrpc': '2.0', 'id': 'm', 'method': method, 'params': params or []}).encode()
+              req = urllib.request.Request('http://127.0.0.1:6800/jsonrpc', data=payload, headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return json.loads(r.read())['result']
+
+          KEYS = ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'uploadSpeed', 'numSeeders', 'connections', 'errorCode', 'errorMessage']
+
+          def fmt(b):
+              b = float(b)
+              for u in ('B', 'KiB', 'MiB', 'GiB'):
+                  if b < 1024 or u == 'GiB':
+                      return '%.1f %s' % (b, u)
+                  b /= 1024
+
+          def download():
+              flags = [l.rstrip('\n') for l in open(FLAGS, encoding='utf-8') if l.strip()]
+              cmd = ['aria2c'] + flags + ['--enable-rpc=true', '--rpc-listen-port=6800', '--bt-stop-timeout=600', '--bt-max-peers=120', '-d', DATA, '--', TORRENT]
+              proc = subprocess.Popen(cmd)
+              t0 = time.time()
+              maxsp = maxseed = maxconn = 0
+              lastlog = 0.0
+              finished = None
+              try:
+                  while True:
+                      time.sleep(3)
+                      try:
+                          act = rpc('aria2.tellActive', [KEYS])
+                          stp = rpc('aria2.tellStopped', [0, 20, KEYS])
+                      except Exception:
+                          if proc.poll() is not None:
+                              raise RuntimeError('aria2 stopped unexpectedly (code %s)' % proc.returncode)
+                          continue
+                      bad = next((x for x in stp if x.get('status') == 'error'), None)
+                      if bad:
+                          raise RuntimeError('aria2 error %s: %s' % (bad.get('errorCode'), bad.get('errorMessage')))
+                      finished = next((x for x in stp if x.get('status') == 'complete'), None)
+                      cur = act[0] if act else finished
+                      el = int(time.time() - t0)
+                      if cur is None:
+                          push({'v': 1, 'phase': 'download', 'el': el, 'name': TNAME, 'total': TSIZE, 'done': 0, 'speed': 0, 'up': 0, 'seeds': 0, 'conns': 0, 'peers': [], 'maxsp': 0, 'eta': -1})
+                          continue
+                      total = num(cur.get('totalLength')) or TSIZE
+                      done = num(cur.get('completedLength'))
+                      sp = num(cur.get('downloadSpeed'))
+                      up = num(cur.get('uploadSpeed'))
+                      seeds = num(cur.get('numSeeders'))
+                      conns = num(cur.get('connections'))
+                      maxsp = max(maxsp, sp); maxseed = max(maxseed, seeds); maxconn = max(maxconn, conns)
+                      peers = []
+                      if act:
+                          try:
+                              pl = rpc('aria2.getPeers', [cur.get('gid')])
+                              pl.sort(key=lambda p: -num(p.get('downloadSpeed')))
+                              for p in pl[:12]:
+                                  peers.append({'ip': p.get('ip'), 'port': num(p.get('port')), 'dl': num(p.get('downloadSpeed')), 'ul': num(p.get('uploadSpeed')), 'seed': str(p.get('seeder')) == 'true'})
+                          except Exception:
+                              pass
+                      eta = int((total - done) / sp) if sp > 0 and total > done else -1
+                      st = {'v': 1, 'phase': 'download', 'el': el, 'name': TNAME, 'total': total, 'done': done, 'speed': sp, 'up': up, 'seeds': seeds, 'conns': conns, 'peers': peers, 'maxsp': maxsp, 'eta': eta}
+                      push(st)
+                      if time.time() - lastlog >= 15:
+                          lastlog = time.time()
+                          say('[%02d:%02d] %.1f%%  %s/s  seeders %d  leechers %d  connected %d  eta %s' % (el // 60, el % 60, 100.0 * done / total if total else 0, fmt(sp), seeds, max(0, conns - seeds), conns, ('%ds' % eta) if eta >= 0 else '?'))
+                      if finished and not act:
+                          break
+                  el = max(1, time.time() - t0)
+                  total = num(finished.get('totalLength')) or TSIZE
+                  return {'el': el, 'total': total, 'maxsp': maxsp, 'maxseed': maxseed, 'maxconn': maxconn}
+              finally:
+                  try:
+                      rpc('aria2.forceShutdown')
+                  except Exception:
+                      pass
+                  try:
+                      proc.wait(timeout=20)
+                  except Exception:
+                      proc.kill()
+
+          def collect():
+              for root, _, files in os.walk(DATA):
+                  for f in files:
+                      if f.endswith('.aria2') or f.endswith('.torrent'):
+                          os.remove(os.path.join(root, f))
+              allf = [os.path.join(r, f) for r, _, fs in os.walk(DATA) for f in fs]
+              if not allf:
+                  raise RuntimeError('no file was downloaded')
+              if len(allf) == 1:
+                  return allf[0], safe(os.path.basename(allf[0])), 1
+              out = os.path.join(os.path.dirname(os.path.abspath(DATA)), 'out.zip')
+              subprocess.run(['zip', '-0', '-r', '-q', out, '.'], cwd=DATA, check=True)
+              say('several files: packed into one ZIP without compression')
+              return out, safe(TNAME) + '.zip', len(allf)
+
+          def upload(path):
+              name = 'magnet-%s.bin' % RUN
+              if DRY:
+                  say('[dry] upload', path, name)
+                  return
+              cmd = 'curl -sS -f -X POST -T "$MG_FILE" -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/octet-stream" --max-time 3300 "https://uploads.github.com/repos/$MG_REPO/releases/$MG_RID/assets?name=$MG_NAME" -o /dev/null'
+              env = dict(os.environ, MG_FILE=path, MG_REPO=REPO, MG_RID=str(RID), MG_NAME=name)
+              rc = subprocess.run(['bash', '-c', cmd], env=env).returncode
+              if rc != 0:
+                  raise RuntimeError('asset upload failed (curl code %d)' % rc)
+
+          def main():
+              push({'v': 1, 'phase': 'start', 'name': TNAME, 'total': TSIZE}, True)
+              if RID is None:
+                  say('WARNING: could not create the draft release used for the live status; the download goes on without live status')
+              say('[%s] STEP magnet: download (live status goes to the draft release %s)' % (time.strftime('%H:%M:%S', time.gmtime()), RID))
+              d = download()
+              avg = d['total'] / d['el']
+              say('AVG_SPEED_SERVER: %.2f MB/s' % (avg / 1048576))
+              push({'v': 1, 'phase': 'pack', 'name': TNAME, 'total': d['total'], 'done': d['total']}, True)
+              path, name, count = collect()
+              size = os.path.getsize(path)
+              say('final file: %s (%d bytes, %d file(s))' % (name, size, count))
+              if size > LIMIT:
+                  raise RuntimeError('final file is over 2 GiB, a GitHub release cannot hold it')
+              push({'v': 1, 'phase': 'upload', 'name': name, 'total': size, 'done': size}, True)
+              if RID is None:
+                  raise RuntimeError('could not create the release (see the status push error above)')
+              upload(path)
+              rep = {'v': 1, 'run': RUN, 'phase': 'done', 'name': name, 'size': size, 'files': count, 'el': int(d['el']), 'avg': int(avg), 'maxsp': d['maxsp'], 'maxseed': d['maxseed'], 'maxconn': d['maxconn']}
+              gh('PATCH', '/repos/%s/releases/%s' % (REPO, RID), {'draft': False, 'tag_name': TAG, 'target_commitish': REF, 'name': name, 'body': json.dumps(rep, separators=(',', ':')), 'make_latest': 'false'})
+              say('REPORT: %s | size %s | download time %ds | avg %s/s | max %s/s | max seeders %d | max connected %d' % (name, fmt(size), d['el'], fmt(avg), fmt(d['maxsp']), d['maxseed'], d['maxconn']))
+
+          try:
+              main()
+          except Exception as e:
+              say('ERROR:', e)
+              push({'v': 1, 'phase': 'error', 'msg': str(e)[:300]}, True)
+              sys.exit(1)
+          PY
+          python3 /tmp/mg/dl.py "$TORRENT" "$TNAME" "$TSIZE"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then echo "ERROR: magnet job failed (code $RC)"; exit 1; fi
+
+      - name: Download and commit
+        if: steps.kind.outputs.magnet != 'true'
+        env:
+          SRC_URL: ${{ inputs.url }}
+          DEST: ${{ inputs.path }}
+          EXTRACT: ${{ inputs.extract }}
+          VIDEO: ${{ steps.kind.outputs.video }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e -o pipefail
+          case "$DEST" in /*|*..*) echo "bad path"; exit 1;; esac
+          if [ "$VIDEO" = "true" ]; then
+            [ -n "$DEST" ] || { echo "empty path"; exit 1; }
+            SIZE=$(stat -c %s /tmp/dl/v.mp4)
+            python3 - <<'PY' || true
+          import glob, os, re
+          u = {'B': 1, 'KiB': 1024, 'MiB': 1024**2, 'GiB': 1024**3}
+          rx = r'100(?:\.0)?% of\s+~?\s*([\d.]+)(B|KiB|MiB|GiB)\s+in\s+[\d:]+\s+at\s+([\d.]+)(B|KiB|MiB|GiB)/s'
+          for f in sorted(glob.glob('/tmp/yt/logs/ytdlp_*.log'), key=os.path.getmtime, reverse=True):
+              m = re.findall(rx, open(f, errors='replace').read())
+              if m:
+                  size = sum(float(a) * u[b] for a, b, c, d in m)
+                  secs = sum(float(a) * u[b] / (float(c) * u[d]) for a, b, c, d in m)
+                  print('AVG_SPEED_SERVER: %.2f MB/s' % (size / secs / 1024**2))
+                  break
+          PY
+            if [ "$SIZE" -gt 104857599 ]; then
+              # too big for a git commit -> publish it in Releases (up to 2 GiB per file)
+              F="/tmp/dl/$(basename "$DEST")"
+              mv /tmp/dl/v.mp4 "$F"
+              gh release create "remote-$GITHUB_RUN_ID" "$F" --target "$GITHUB_REF_NAME" --title "$(basename "$DEST")" --notes "$SRC_URL"
+              echo "video is $SIZE bytes: published in Releases, tag remote-$GITHUB_RUN_ID"
+              exit 0
+            fi
+            mkdir -p "$(dirname "$DEST")"
+            mv /tmp/dl/v.mp4 "$DEST"
+            git add -- "$DEST"
+            MSG="Remote upload (video): $DEST"
+          elif [ "$EXTRACT" = "true" ]; then
+            D="${DEST:-.}"
+            mkdir -p /tmp/dl /tmp/ex
+            curl -fL --retry 3 -o /tmp/dl/a.zip -w '%{speed_download}' "$SRC_URL" | awk '{printf "AVG_SPEED_SERVER: %.2f MB/s\n", $1/1048576}'
+            unzip -q /tmp/dl/a.zip -d /tmp/ex
+            rm -f /tmp/dl/a.zip
+            rm -rf /tmp/ex/.git /tmp/ex/.github/workflows
+            # files of 100 MB or more cannot be committed: publish them in Releases, commit the rest
+            mkdir -p /tmp/big
+            while IFS= read -r -d '' f; do
+              name=$(basename "$f"); k=1
+              while [ -e "/tmp/big/$name" ]; do k=$((k+1)); name="$k-$(basename "$f")"; done
+              mv "$f" "/tmp/big/$name"
+            done < <(find /tmp/ex -type f -size +104857599c -print0)
+            if [ -n "$(ls -A /tmp/big)" ]; then
+              ls -l /tmp/big
+              if [ -n "$(find /tmp/big -type f -size +2147483647c)" ]; then echo "ERROR: a file is 2 GiB or more, too big for Releases"; exit 1; fi
+              gh release create "remote-$GITHUB_RUN_ID" /tmp/big/* --target "$GITHUB_REF_NAME" --title "unzipped big files" --notes "files of 100 MB or more"
+            fi
+            mkdir -p "$D"
+            cp -a /tmp/ex/. "$D"/
+            if [ -n "$(find /tmp/ex -type f -print -quit)" ]; then git add -A -- "$D"; fi
+            MSG="Remote upload (unzip): $D"
+          else
+            [ -n "$DEST" ] || { echo "empty path"; exit 1; }
+            mkdir -p /tmp/dl
+            F="/tmp/dl/$(basename "$DEST")"
+            curl -fL --retry 3 --max-filesize 2147483647 -o "$F" -w '%{speed_download}' "$SRC_URL" | awk '{printf "AVG_SPEED_SERVER: %.2f MB/s\n", $1/1048576}'
+            ls -l "$F"
+            # 100 MB or more cannot be committed: publish it in Releases
+            if [ "$(stat -c %s "$F")" -gt 104857599 ]; then
+              gh release create "remote-$GITHUB_RUN_ID" "$F" --target "$GITHUB_REF_NAME" --title "$(basename "$DEST")" --notes "file of 100 MB or more"
+              exit 0
+            fi
+            mkdir -p "$(dirname "$DEST")"
+            mv "$F" "$DEST"
+            git add -- "$DEST"
+            MSG="Remote upload: $DEST"
+          fi
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit -m "$MSG" || { echo "nothing changed"; exit 0; }
+          git push
+
+      - name: Magnet - remove an unfinished draft release
+        if: always() && steps.kind.outputs.magnet == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RID=$(cat /tmp/mg/rid 2>/dev/null)
+          [ -n "$RID" ] || exit 0
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RID" --jq .draft 2>/dev/null)" = "true" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$RID" && echo "unfinished draft release removed"
+          fi
+
+      - name: Video - update own saved proxies list (always)
+        if: always() && steps.kind.outputs.youtube == 'true'
+        run: |
+          set +e
+          touch good_proxies.txt /tmp/yt/valid.txt /tmp/yt/failed.txt /tmp/yt/ok.txt /tmp/yt/logs/attempts.txt
+          cp /tmp/yt/failed.txt /tmp/yt/logs/failed_in_download.txt
+          if grep -q "SUCCESS" /tmp/yt/logs/attempts.txt; then
+            # a video was downloaded, so the video is fine: proxies that failed before it are dead -> remove them
+            { cat /tmp/yt/ok.txt; grep -vxFf /tmp/yt/failed.txt good_proxies.txt; grep -vxFf /tmp/yt/failed.txt /tmp/yt/valid.txt; } | awk 'NF && !seen[$0]++' | head -30 > /tmp/yt/new_list.txt
+          else
+            echo "no download this run -> NOT removing saved proxies (cannot tell a dead proxy from a bad link)"
+            { cat good_proxies.txt; cat /tmp/yt/valid.txt; } | awk 'NF && !seen[$0]++' | head -30 > /tmp/yt/new_list.txt
+          fi
+          cp /tmp/yt/new_list.txt good_proxies.txt
+          echo "own list now has $(grep -c . good_proxies.txt) proxies (working this run: $(grep -c . /tmp/yt/ok.txt), failed: $(grep -c . /tmp/yt/failed.txt))"
+          echo "  proxy that worked this run : $(sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#' /tmp/yt/ok.txt | tr '\n' ' ')"
+          echo "  removed from own list      : $(sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#' /tmp/yt/failed.txt | tr '\n' ' ')"
+          echo "  own list now (hosts)       : $(sed -E 's#^[a-z]+://[^@]+@([^:/?]+).*#\1#' good_proxies.txt | tr '\n' ' ')"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -- good_proxies.txt
+          if git diff --cached --quiet -- good_proxies.txt; then
+            echo "good_proxies.txt unchanged"
+          else
+            git commit -m "Update good_proxies.txt [skip ci]" -- good_proxies.txt
+            git pull --rebase origin "$GITHUB_REF_NAME" || true
+            git push origin "HEAD:$GITHUB_REF_NAME" || echo "push failed"
+          fi
+
+      - name: Upload video logs
+        if: always() && steps.kind.outputs.video == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-video-logs
+          path: /tmp/yt/logs/
+          if-no-files-found: ignore
+          retention-days: 1
